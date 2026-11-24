@@ -234,19 +234,27 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         if (sharedFileId != _addonId)
             return;
 
-        if (_pendingUpdateTimes.TryRemove(sharedFileId, out var newUpdateTime))
-        {
-            _addonLastUpdateTimes[sharedFileId] = newUpdateTime;
-
-            _logger.LogInformation("Successfully updated addon {id}. New last update time is {time}",
-                                   sharedFileId,
-                                   newUpdateTime);
-        }
+        // Steam can fire hundreds of results for one DownloadItem (659 Success in 14 s on 24 Nov),
+        // and the engine downloads the -dual_addon item on its own. Only a download we asked for counts.
+        if (!_pendingUpdateTimes.ContainsKey(sharedFileId))
+            return;
 
         switch (result)
         {
             case SteamApiResult.Success:
-                HandleDownloadSuccess(sharedFileId);
+                // TryRemove picks exactly one winner among duplicate callbacks.
+                if (!_pendingUpdateTimes.TryRemove(sharedFileId, out var newUpdateTime))
+                    return;
+
+                _retryCounts.TryRemove(sharedFileId, out _);
+                _addonLastUpdateTimes[sharedFileId] = newUpdateTime;
+
+                _logger.LogInformation("Successfully updated addon {id}. New last update time is {time}",
+                                       sharedFileId,
+                                       newUpdateTime);
+
+                SaveAddonUpdateTimes();
+                Task.Run(UpdateAssetsFromPackage, _token.Token);
 
                 break;
             case SteamApiResult.Fail:
@@ -263,26 +271,9 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         }
     }
 
-    private void HandleDownloadSuccess(ulong sharedFileId)
-    {
-        if (_pendingUpdateTimes.TryRemove(sharedFileId, out var newUpdateTime))
-        {
-            _addonLastUpdateTimes[sharedFileId] = newUpdateTime;
-
-            _logger.LogInformation("Successfully updated addon {id}. New last update time is {time}",
-                                   sharedFileId,
-                                   newUpdateTime);
-        }
-
-        SaveAddonUpdateTimes();
-
-        Task.Run(UpdateAssetsFromPackage, _token.Token);
-    }
-
+    // Keeps the pending entry so the retried download's Success still passes the gate above.
     private void HandleDownloadRetry(ulong sharedFileId, SteamApiResult reason)
     {
-        _pendingUpdateTimes.TryRemove(sharedFileId, out _);
-
         var currentRetries = _retryCounts.GetValueOrDefault(sharedFileId, 0);
 
         if (currentRetries < MaxRetries)
@@ -300,8 +291,11 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         {
             _logger.LogError("Failed to download addon {id} after {max} attempts. Giving up.", sharedFileId, MaxRetries);
             _retryCounts.TryRemove(sharedFileId, out _);
+            _pendingUpdateTimes.TryRemove(sharedFileId, out _);
         }
     }
+
+    private int _extracting;
 
     private void UpdateAssetsFromPackage()
     {
@@ -310,21 +304,36 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
             return;
         }
 
-        HashSet<string> allPackageFilePaths;
-
-        try
+        // Single flight: one extraction of the 2 GB vpk at a time, never a queue of them.
+        if (Interlocked.Exchange(ref _extracting, 1) == 1)
         {
-            allPackageFilePaths = ExtractVpkContent();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Critical error extracting VPK: {path}", _vpkPath);
+            _logger.LogWarning("Extraction already running, skipping");
 
             return;
         }
 
-        CleanupObsoleteFiles(allPackageFilePaths);
-        CleanupSourceContent();
+        try
+        {
+            HashSet<string> allPackageFilePaths;
+
+            try
+            {
+                allPackageFilePaths = ExtractVpkContent();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Critical error extracting VPK: {path}", _vpkPath);
+
+                return;
+            }
+
+            CleanupObsoleteFiles(allPackageFilePaths);
+            CleanupSourceContent();
+        }
+        finally
+        {
+            Volatile.Write(ref _extracting, 0);
+        }
 
         _modSharp.InvokeFrameAction(RestartLevel);
     }
@@ -535,7 +544,7 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                    lastUpdateTimeLocal,
                                    localTime);
 
-            if (lastUpdateTimeLocal > localTime)
+            if (lastUpdateTimeLocal > localTime && !_pendingUpdateTimes.ContainsKey(detail.PublishedFileId))
             {
                 _logger.LogInformation("New version of {title} found. Remote: {time}. Starting download...",
                                        detail.Title,
