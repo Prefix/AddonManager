@@ -237,7 +237,11 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         // Steam can fire hundreds of results for one DownloadItem (659 Success in 14 s on 24 Nov),
         // and the engine downloads the -dual_addon item on its own. Only a download we asked for counts.
         if (!_pendingUpdateTimes.ContainsKey(sharedFileId))
+        {
+            Interlocked.Increment(ref _ignoredResults);
+
             return;
+        }
 
         switch (result)
         {
@@ -255,6 +259,13 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
 
                 SaveAddonUpdateTimes();
                 Task.Run(UpdateAssetsFromPackage, _token.Token);
+
+                // The duplicate results trail in for ~15 s; report them once, after the burst.
+                Task.Delay(TimeSpan.FromSeconds(60), _token.Token)
+                    .ContinueWith(_ => _logger.LogInformation("Ignored {count} duplicate download results for addon {id}",
+                                                              Interlocked.Exchange(ref _ignoredResults, 0),
+                                                              sharedFileId),
+                                  TaskContinuationOptions.OnlyOnRanToCompletion);
 
                 break;
             case SteamApiResult.Fail:
@@ -296,6 +307,7 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
     }
 
     private int _extracting;
+    private int _ignoredResults;
 
     private void UpdateAssetsFromPackage()
     {
