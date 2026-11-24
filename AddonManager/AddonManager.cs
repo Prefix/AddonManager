@@ -556,13 +556,13 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                    lastUpdateTimeLocal,
                                    localTime);
 
-            if (lastUpdateTimeLocal > localTime && !_pendingUpdateTimes.ContainsKey(detail.PublishedFileId))
+            // TryAdd is atomic: two overlapping checks request the download once.
+            if (lastUpdateTimeLocal > localTime && _pendingUpdateTimes.TryAdd(detail.PublishedFileId, lastUpdateTimeLocal))
             {
                 _logger.LogInformation("New version of {title} found. Remote: {time}. Starting download...",
                                        detail.Title,
                                        lastUpdateTimeLocal);
 
-                _pendingUpdateTimes[detail.PublishedFileId] = lastUpdateTimeLocal;
                 _steamApi.DownloadItem(detail.PublishedFileId, true);
             }
         }
