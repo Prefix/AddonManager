@@ -178,9 +178,17 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
             return;
         }
 
+        _levelRestartPending = false;
+
         Task.Run(CheckAddonDetail, _token.Token);
 
-        _modSharp.PushTimer(() => { Task.Run(CheckAddonDetail, _token.Token); },
+        _modSharp.PushTimer(() =>
+                            {
+                                if (_levelRestartPending)
+                                    RestartLevel();
+
+                                Task.Run(CheckAddonDetail, _token.Token);
+                            },
                             60.0f * _config.Interval,
                             GameTimerFlags.Repeatable | GameTimerFlags.StopOnMapEnd);
     }
@@ -289,25 +297,38 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
 
         if (currentRetries < MaxRetries)
         {
-            _logger.LogWarning("Failed to download addon {id} due to {reason}. Retrying (Attempt {attempt}/{max}) in 5 seconds...",
+            // 5, 10, 20, 40, 80 s: a Steam CM drop takes 4-8 s to reconnect, and retrying at once burned
+            // all 5 attempts inside one such window (cstema Event, 11 Dec).
+            var delay = 5 << currentRetries;
+
+            _logger.LogWarning("Failed to download addon {id} due to {reason} (Steam logged on: {loggedOn}). Retrying (Attempt {attempt}/{max}) in {delay} seconds...",
                                sharedFileId,
                                reason,
+                               _steamApi.BLoggedOn(),
                                currentRetries + 1,
-                               MaxRetries);
+                               MaxRetries,
+                               delay);
 
             _retryCounts[sharedFileId] = currentRetries + 1;
-            _steamApi.DownloadItem(sharedFileId, true);
+
+            Task.Delay(TimeSpan.FromSeconds(delay), _token.Token)
+                .ContinueWith(_ => _modSharp.InvokeFrameAction(() => _steamApi.DownloadItem(sharedFileId, true)),
+                              TaskContinuationOptions.OnlyOnRanToCompletion);
         }
         else
         {
-            _logger.LogError("Failed to download addon {id} after {max} attempts. Giving up.", sharedFileId, MaxRetries);
+            _logger.LogError("Failed to download addon {id} after {max} attempts (Steam logged on: {loggedOn}). Giving up until the next check.",
+                             sharedFileId,
+                             MaxRetries,
+                             _steamApi.BLoggedOn());
             _retryCounts.TryRemove(sharedFileId, out _);
             _pendingUpdateTimes.TryRemove(sharedFileId, out _);
         }
     }
 
-    private int _extracting;
-    private int _ignoredResults;
+    private int  _extracting;
+    private int  _ignoredResults;
+    private bool _levelRestartPending;
 
     private void UpdateAssetsFromPackage()
     {
@@ -471,10 +492,19 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                                  SignOnState: >= SignOnState.Connected,
                                              });
 
+        // The new content mounts on the next map load. With players on, retry at each check until
+        // the server empties; a map change in between clears the flag in OnServerActivate.
         if (hasActivePlayers)
         {
+            if (!_levelRestartPending)
+                _logger.LogInformation("Players online, new addon content loads at the next map change or once the server is empty");
+
+            _levelRestartPending = true;
+
             return;
         }
+
+        _levelRestartPending = false;
 
         try
         {
