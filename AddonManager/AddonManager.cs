@@ -166,7 +166,7 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         _modSharp.RemoveSteamListener(this);
         _modSharp.RemoveGameListener(this);
 
-        _conVar.ReleaseCommand("addon_reload_config");
+        _conVar.ReleaseServerCommandCallback("addon_reload_config", OnCommandReloadConfig);
 
         _token.Cancel();
     }
@@ -178,9 +178,26 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
             return;
         }
 
+        _levelRestartPending = false;
+
+        // Addons mount at map load, so the vpk on disk now is what this map loaded. Compare its time
+        // with the "Successfully updated" line to see whether a map load picked up the new revision.
+        var vpk = new FileInfo(_vpkPath);
+        _logger.LogInformation("Map {map} loaded with addons {addons}; addon {id} vpk on disk modified {time:u}",
+                               _globalVars.MapName,
+                               _modSharp.GetAddonName(),
+                               _addonId,
+                               vpk.Exists ? vpk.LastWriteTimeUtc : null);
+
         Task.Run(CheckAddonDetail, _token.Token);
 
-        _modSharp.PushTimer(() => { Task.Run(CheckAddonDetail, _token.Token); },
+        _modSharp.PushTimer(() =>
+                            {
+                                if (_levelRestartPending)
+                                    RestartLevel();
+
+                                Task.Run(CheckAddonDetail, _token.Token);
+                            },
                             60.0f * _config.Interval,
                             GameTimerFlags.Repeatable | GameTimerFlags.StopOnMapEnd);
     }
@@ -285,29 +302,52 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
     // Keeps the pending entry so the retried download's Success still passes the gate above.
     private void HandleDownloadRetry(ulong sharedFileId, SteamApiResult reason)
     {
+        // Steam can deliver results in bursts; only the first failure of a burst schedules a retry.
+        if (Interlocked.Exchange(ref _retryScheduled, 1) == 1)
+            return;
+
         var currentRetries = _retryCounts.GetValueOrDefault(sharedFileId, 0);
 
         if (currentRetries < MaxRetries)
         {
-            _logger.LogWarning("Failed to download addon {id} due to {reason}. Retrying (Attempt {attempt}/{max}) in 5 seconds...",
+            // 5, 10, 20, 40, 80 s: a Steam CM drop takes 4-8 s to reconnect, and retrying at once burned
+            // all 5 attempts inside one such window (cstema Event, 11 Dec).
+            var delay = 5 << currentRetries;
+
+            _logger.LogWarning("Failed to download addon {id} due to {reason} (Steam logged on: {loggedOn}). Retrying (Attempt {attempt}/{max}) in {delay} seconds...",
                                sharedFileId,
                                reason,
+                               _steamApi.BLoggedOn(),
                                currentRetries + 1,
-                               MaxRetries);
+                               MaxRetries,
+                               delay);
 
             _retryCounts[sharedFileId] = currentRetries + 1;
-            _steamApi.DownloadItem(sharedFileId, true);
+
+            Task.Delay(TimeSpan.FromSeconds(delay), _token.Token)
+                .ContinueWith(_ => _modSharp.InvokeFrameAction(() =>
+                                                                {
+                                                                    Volatile.Write(ref _retryScheduled, 0);
+                                                                    _steamApi.DownloadItem(sharedFileId, true);
+                                                                }),
+                              TaskContinuationOptions.OnlyOnRanToCompletion);
         }
         else
         {
-            _logger.LogError("Failed to download addon {id} after {max} attempts. Giving up.", sharedFileId, MaxRetries);
+            _logger.LogError("Failed to download addon {id} after {max} attempts (Steam logged on: {loggedOn}). Giving up until the next check.",
+                             sharedFileId,
+                             MaxRetries,
+                             _steamApi.BLoggedOn());
             _retryCounts.TryRemove(sharedFileId, out _);
             _pendingUpdateTimes.TryRemove(sharedFileId, out _);
+            Volatile.Write(ref _retryScheduled, 0);
         }
     }
 
-    private int _extracting;
-    private int _ignoredResults;
+    private int  _extracting;
+    private int  _ignoredResults;
+    private bool _levelRestartPending;
+    private int  _retryScheduled;
 
     private void UpdateAssetsFromPackage()
     {
@@ -471,10 +511,19 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                                  SignOnState: >= SignOnState.Connected,
                                              });
 
+        // The new content mounts on the next map load. With players on, retry at each check until
+        // the server empties; a map change in between clears the flag in OnServerActivate.
         if (hasActivePlayers)
         {
+            if (!_levelRestartPending)
+                _logger.LogInformation("Players online, new addon content loads at the next map change or once the server is empty");
+
+            _levelRestartPending = true;
+
             return;
         }
+
+        _levelRestartPending = false;
 
         try
         {
@@ -565,7 +614,9 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                        lastUpdateTimeLocal);
 
                 _pendingUpdateTimes[detail.PublishedFileId] = lastUpdateTimeLocal;
-                _steamApi.DownloadItem(detail.PublishedFileId, true);
+
+                var id = detail.PublishedFileId;
+                _modSharp.InvokeFrameAction(() => _steamApi.DownloadItem(id, true));
             }
         }
         catch (Exception e)
