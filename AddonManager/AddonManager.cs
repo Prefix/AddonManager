@@ -166,7 +166,7 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         _modSharp.RemoveSteamListener(this);
         _modSharp.RemoveGameListener(this);
 
-        _conVar.ReleaseCommand("addon_reload_config");
+        _conVar.ReleaseServerCommandCallback("addon_reload_config", OnCommandReloadConfig);
 
         _token.Cancel();
     }
@@ -179,6 +179,15 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
         }
 
         _levelRestartPending = false;
+
+        // Addons mount at map load, so the vpk on disk now is what this map loaded. Compare its time
+        // with the "Successfully updated" line to see whether a map load picked up the new revision.
+        var vpk = new FileInfo(_vpkPath);
+        _logger.LogInformation("Map {map} loaded with addons {addons}; addon {id} vpk on disk modified {time:u}",
+                               _globalVars.MapName,
+                               _modSharp.GetAddonName(),
+                               _addonId,
+                               vpk.Exists ? vpk.LastWriteTimeUtc : null);
 
         Task.Run(CheckAddonDetail, _token.Token);
 
