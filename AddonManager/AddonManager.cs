@@ -302,6 +302,10 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
     // Keeps the pending entry so the retried download's Success still passes the gate above.
     private void HandleDownloadRetry(ulong sharedFileId, SteamApiResult reason)
     {
+        // Steam can deliver results in bursts; only the first failure of a burst schedules a retry.
+        if (Interlocked.Exchange(ref _retryScheduled, 1) == 1)
+            return;
+
         var currentRetries = _retryCounts.GetValueOrDefault(sharedFileId, 0);
 
         if (currentRetries < MaxRetries)
@@ -321,7 +325,11 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
             _retryCounts[sharedFileId] = currentRetries + 1;
 
             Task.Delay(TimeSpan.FromSeconds(delay), _token.Token)
-                .ContinueWith(_ => _modSharp.InvokeFrameAction(() => _steamApi.DownloadItem(sharedFileId, true)),
+                .ContinueWith(_ => _modSharp.InvokeFrameAction(() =>
+                                                                {
+                                                                    Volatile.Write(ref _retryScheduled, 0);
+                                                                    _steamApi.DownloadItem(sharedFileId, true);
+                                                                }),
                               TaskContinuationOptions.OnlyOnRanToCompletion);
         }
         else
@@ -332,12 +340,14 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                              _steamApi.BLoggedOn());
             _retryCounts.TryRemove(sharedFileId, out _);
             _pendingUpdateTimes.TryRemove(sharedFileId, out _);
+            Volatile.Write(ref _retryScheduled, 0);
         }
     }
 
     private int  _extracting;
     private int  _ignoredResults;
     private bool _levelRestartPending;
+    private int  _retryScheduled;
 
     private void UpdateAssetsFromPackage()
     {
@@ -604,7 +614,9 @@ public class AddonManager : IModSharpModule, ISteamListener, IGameListener
                                        lastUpdateTimeLocal);
 
                 _pendingUpdateTimes[detail.PublishedFileId] = lastUpdateTimeLocal;
-                _steamApi.DownloadItem(detail.PublishedFileId, true);
+
+                var id = detail.PublishedFileId;
+                _modSharp.InvokeFrameAction(() => _steamApi.DownloadItem(id, true));
             }
         }
         catch (Exception e)
